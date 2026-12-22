@@ -1,6 +1,6 @@
 """
 Equation-Sie — Outil de prospection géolocalisée
-Croise la base Pipedrive (organisations + contacts) avec une adresse pivot
+Croise la base HubSpot (sociétés + contacts) avec une adresse pivot
 et un rayon, pour sortir les sociétés et contacts dans la zone.
 """
 
@@ -14,6 +14,8 @@ from math import radians, cos, sin, asin, sqrt
 import streamlit as st
 import pandas as pd
 import requests
+
+import hubspot_geo
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -289,9 +291,9 @@ def run_proximity_search(pivot_address: str, radius_m: int):
     orgs = load_geocoded()
     contacts = load_contacts()
     if orgs is None:
-        return None, "Aucun fichier organisations géocodé. Va dans l'onglet Admin pour en charger un."
+        return None, "Aucune société chargée. Va dans l'onglet Admin pour synchroniser HubSpot."
     if contacts is None:
-        return None, "Aucun fichier contacts. Va dans l'onglet Admin pour en charger un."
+        return None, "Aucun contact chargé. Va dans l'onglet Admin pour synchroniser HubSpot."
 
     orgs = orgs.dropna(subset=["Latitude", "Longitude"]).copy()
     orgs["Organisation - ID"] = orgs["Organisation - ID"].astype(str)
@@ -429,7 +431,7 @@ def build_export_xlsx(result):
 
     # Renommer les colonnes agrégées
     recap = recap.rename(columns={
-        "Organisation - ID": "ID Pipedrive",
+        "Organisation - ID": "ID HubSpot",
         "Nb_contacts": "Nb contacts",
         "Nb_emails": "Nb emails",
         "Nb_telephones": "Nb tél.",
@@ -442,7 +444,7 @@ def build_export_xlsx(result):
         "Nb contacts", "Nb emails", "Nb tél.", "Nb LinkedIn",
         "Nb postes", "Surface (m²)", "Type contrat", "Opérateur flex",
         "Année début bail", "Prochaine échéance", "Date fin échéance",
-        "LinkedIn société", "ID Pipedrive",
+        "LinkedIn société", "ID HubSpot",
     ]
     recap_cols_order = [c for c in recap_cols_order if c in recap.columns]
     recap = recap[recap_cols_order].sort_values(["Distance (m)", "Société"])
@@ -474,7 +476,7 @@ def build_export_xlsx(result):
         "Organisation - PROCHAINE ECHEANCE DE CONTRAT": "Prochaine échéance",
         "Organisation - Date de fin de PROCHAINE ECHEANCE DE CONTRAT": "Date fin échéance",
         "Organisation - Profil LinkedIn": "LinkedIn société",
-        "Organisation - ID": "ID Pipedrive",
+        "Organisation - ID": "ID HubSpot",
     }
     sans_export = sans_export.rename(columns=sans_rename).sort_values("Distance (m)")
 
@@ -556,7 +558,7 @@ def build_export_xlsx(result):
 # UI
 # ─────────────────────────────────────────────────────────────────────────────
 st.title("📍 Equation-Sie — Prospection géolocalisée")
-st.caption("Croise la base Pipedrive avec une adresse pivot pour sortir les sociétés et contacts dans la zone.")
+st.caption("Croise la base HubSpot avec une adresse pivot pour sortir les sociétés et contacts dans la zone.")
 
 
 # ─── Authentification globale (mot de passe d'équipe) ───────────────────────
@@ -610,11 +612,11 @@ with st.container(border=True):
     c1, c2, c3 = st.columns(3)
     with c1:
         st.metric("Organisations", f"{meta['orgs_rows']:,}".replace(",", " "))
-        st.caption(f"Importé : {fmt_date(meta['orgs_uploaded_at'])}")
+        st.caption(f"Lu dans HubSpot : {fmt_date(meta['orgs_uploaded_at'])}")
         st.caption(freshness_status(meta["orgs_uploaded_at"]))
     with c2:
         st.metric("Contacts", f"{meta['contacts_rows']:,}".replace(",", " "))
-        st.caption(f"Importé : {fmt_date(meta['contacts_uploaded_at'])}")
+        st.caption(f"Lu dans HubSpot : {fmt_date(meta['contacts_uploaded_at'])}")
         st.caption(freshness_status(meta["contacts_uploaded_at"]))
     with c3:
         success = meta.get("geocoded_success", 0)
@@ -624,12 +626,12 @@ with st.container(border=True):
         st.caption(f"Lancé : {fmt_date(meta['geocoded_at'])}")
         st.caption(f"{success:,} / {total:,} adresses".replace(",", " "))
 
-tab_search, tab_admin = st.tabs(["🔍 Recherche", "⚙️ Admin (import des données)"])
+tab_search, tab_admin = st.tabs(["🔍 Recherche", "⚙️ Admin (synchro HubSpot)"])
 
 # ─── Onglet Recherche ────────────────────────────────────────────────────────
 with tab_search:
     if not os.path.exists(GEOCODED_FILE) or not os.path.exists(CONTACTS_FILE):
-        st.warning("⚠️ Aucune donnée chargée. Va dans l'onglet **Admin** pour importer les fichiers Pipedrive.")
+        st.warning("⚠️ Aucune donnée chargée. Va dans l'onglet **Admin** pour lancer la synchronisation HubSpot.")
     else:
         # Historique (au-dessus du formulaire)
         history = load_history()
@@ -810,68 +812,32 @@ with tab_admin:
     else:
         st.success("✅ Accès admin")
 
-        st.markdown("#### 📊 Import organisations Pipedrive")
-        st.caption("Le fichier sera automatiquement géocodé via l'API BAN. Compter ~1-2 min pour 30 000 lignes.")
-        orgs_upload = st.file_uploader("Fichier organisations (.xlsx)", type="xlsx", key="orgs_up")
-        if orgs_upload and st.button("🚀 Importer et géocoder", key="btn_orgs"):
-            try:
-                pb = st.progress(0.0, text="Lecture du fichier…")
-                file_bytes = orgs_upload.read()
-                total, success = process_orgs_file(file_bytes, progress_bar=pb)
-                pb.progress(1.0, text="Terminé !")
-                now = datetime.now(timezone.utc).isoformat()
-                meta["orgs_uploaded_at"] = now
-                meta["orgs_rows"] = total
-                meta["geocoded_at"] = now
-                meta["geocoded_rows"] = total
-                meta["geocoded_success"] = success
-                save_metadata(meta)
-                st.cache_data.clear()
-                st.success(f"✅ {total:,} organisations importées, {success:,} géocodées ({success/total*100:.1f}%)".replace(",", " "))
+        st.markdown("#### 🔄 Synchronisation HubSpot")
+        st.caption(
+            "Lit toutes les sociétés et tous les contacts dans HubSpot, puis géocode "
+            "les adresses nouvelles ou modifiées via la BAN. Compter une vingtaine de "
+            "minutes la première fois, moins ensuite. Ça tourne sur le serveur : "
+            "tu peux fermer la page. Rien n'est écrit dans HubSpot."
+        )
+        if not hubspot_geo.configure():
+            st.error("❌ HUBSPOT_TOKEN manquant dans les variables d'environnement Render.")
+        elif hubspot_geo.ETAT["en_cours"]:
+            st.info(f"⏳ Synchronisation en cours — {hubspot_geo.ETAT['etape']}")
+            if st.button("🔁 Actualiser l'avancement"):
                 st.rerun()
-            except Exception as e:
-                st.error(f"Erreur : {e}")
-
-        st.markdown("---")
-
-        st.markdown("#### 👥 Import contacts Pipedrive")
-        st.caption("Doit contenir la colonne 'Organisation - ID' pour le croisement.")
-
-        with st.form("form_contacts", clear_on_submit=False):
-            ct_upload = st.file_uploader("Fichier contacts (.xlsx)", type="xlsx", key="ct_up")
-            submit_ct = st.form_submit_button("🚀 Importer les contacts", type="primary")
-
-        if submit_ct:
-            import traceback
-            if not ct_upload:
-                st.error("❌ Aucun fichier sélectionné. Glisse le fichier .xlsx puis clique sur Importer.")
-            else:
-                status_box = st.empty()
-                status_box.info(f"📥 Lecture de **{ct_upload.name}** ({ct_upload.size / 1024 / 1024:.1f} Mo)…")
-                try:
-                    file_bytes = ct_upload.read()
-                    status_box.info(f"📦 Fichier lu ({len(file_bytes) / 1024 / 1024:.1f} Mo) — Parsing Excel…")
-
-                    df_test = pd.read_excel(io.BytesIO(file_bytes))
-                    status_box.info(f"📊 {len(df_test):,} lignes, {len(df_test.columns)} colonnes — Sauvegarde…".replace(",", " "))
-
-                    if "Organisation - ID" not in df_test.columns:
-                        cols_preview = ", ".join(df_test.columns[:10].tolist())
-                        st.error(f"❌ Colonne 'Organisation - ID' absente. Colonnes trouvées : {cols_preview}...")
-                    else:
-                        total = save_contacts_file(file_bytes)
-                        meta["contacts_uploaded_at"] = datetime.now(timezone.utc).isoformat()
-                        meta["contacts_rows"] = total
-                        save_metadata(meta)
-                        st.cache_data.clear()
-                        status_box.empty()
-                        st.success(f"✅ {total:,} contacts importés".replace(",", " "))
-                        st.rerun()
-                except Exception as e:
-                    status_box.empty()
-                    st.error(f"❌ Erreur : {type(e).__name__} — {e}")
-                    with st.expander("🔍 Détails techniques"):
-                        st.code(traceback.format_exc(), language="python")
+        else:
+            if hubspot_geo.ETAT["fin"]:
+                st.success("✅ " + hubspot_geo.ETAT["fin"])
+            if hubspot_geo.ETAT["erreur"]:
+                st.error("❌ Dernière synchronisation en échec : " + hubspot_geo.ETAT["erreur"]
+                         + " — les anciennes données sont conservées.")
+            if st.button("🚀 Synchroniser depuis HubSpot", type="primary"):
+                chemins = {"geocode": GEOCODED_FILE, "contacts": CONTACTS_FILE}
+                hubspot_geo.lancer(chemins, geocode_batch, load_metadata, save_metadata)
+                st.cache_data.clear()
+                st.rerun()
+        if not hubspot_geo.ETAT["en_cours"] and hubspot_geo.ETAT["fin"]:
+            st.cache_data.clear()
 
 st.markdown("---")
 st.caption("Source géocodage : API officielle Base Adresse Nationale (adresse.data.gouv.fr — IGN/INSEE/DINUM)")
