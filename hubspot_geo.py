@@ -10,10 +10,11 @@ Jeton : variable Render HUBSPOT_TOKEN (lecture sociétés + contacts).
 Rien n'est jamais écrit dans HubSpot.
 
 La synchronisation tourne en arrière-plan (lecture HubSpot + géocodage BAN,
-une vingtaine de minutes la première fois). Les adresses déjà géocodées lors
-d'une synchronisation précédente ne sont pas renvoyées à la BAN.
+une vingtaine de minutes la première fois). Tout est écrit sur le disque au
+fur et à mesure (base_locale.py) : le serveur Render n'a que 512 Mo de mémoire.
+Les adresses déjà géocodées ne sont pas renvoyées à la BAN, même si la mise à
+jour précédente a été interrompue.
 """
-import io
 import json
 import os
 import threading
@@ -24,9 +25,13 @@ from datetime import datetime, timezone
 import pandas as pd
 import requests
 
+import base_locale as bl
+
 API = "https://api.hubapi.com"
 PAUSE = 0.11                    # reste sous 100 appels / 10 s
-TAILLE_LOT_BAN = 15000
+TAILLE_LOT_BAN = 5000
+PAUSE_APRES_ERREUR_MIN = 30     # pas de relance immédiate après un échec
+PAUSE_APRES_PLANTAGE_H = 6      # après 2 arrêts brutaux du serveur
 
 # Colonne « façon export Pipedrive » -> propriétés HubSpot (la première remplie gagne)
 ORG = {
@@ -121,9 +126,13 @@ def _valeur(p, noms):
     return None
 
 
+COLS_SOCIETES = ["Organisation - ID", "Organisation - Adresse"] + list(ORG) + bl.GEO
+COLS_CONTACTS = ["Personne - ID", "Organisation - ID"] + list(PERS)
+
+
 def lire_societes(s):
+    """Une société à la fois (générateur)."""
     props = ["address", "address2", "zip", "city"] + [n for noms in ORG.values() for n in noms]
-    lignes = []
     for o in _pages(s, "companies", props, etape="HubSpot, sociétés"):
         p = o.get("properties") or {}
         rue = ", ".join(x for x in (_txt(p.get("address")), _txt(p.get("address2"))) if x)
@@ -132,8 +141,7 @@ def lire_societes(s):
                  "Organisation - Adresse": ", ".join(x for x in (rue, ville) if x) or None}
         for col, noms in ORG.items():
             ligne[col] = _valeur(p, noms)
-        lignes.append(ligne)
-    return pd.DataFrame(lignes)
+        yield ligne
 
 
 def _societe_principale(o):
@@ -145,96 +153,127 @@ def _societe_principale(o):
 
 
 def lire_contacts(s):
+    """Un contact à la fois (générateur)."""
     props = [n for noms in PERS.values() for n in noms]
-    lignes = []
     for o in _pages(s, "contacts", props, associations="companies", etape="HubSpot, contacts"):
         p = o.get("properties") or {}
         ligne = {"Personne - ID": str(o["id"]), "Organisation - ID": _societe_principale(o)}
         for col, noms in PERS.items():
             ligne[col] = _valeur(p, noms)
-        lignes.append(ligne)
-    return pd.DataFrame(lignes)
+        yield ligne
 
 
-def _geocoder(df, ancien, geocode_batch):
-    """Reprend le géocodage précédent pour les adresses inchangées, envoie le reste à la BAN."""
-    geo_cols = ["Latitude", "Longitude", "Score_geocodage", "Adresse_normalisee",
-                "Code_postal", "Ville", "Type_matching"]
-    df = df.copy()
-    if ancien is not None and not ancien.empty and "Organisation - Adresse" in ancien.columns:
-        a = ancien[["Organisation - ID", "Organisation - Adresse"] + [c for c in geo_cols if c in ancien.columns]].copy()
-        a["Organisation - ID"] = a["Organisation - ID"].astype(str)
-        a = a.dropna(subset=["Latitude"]).drop_duplicates(subset=["Organisation - ID"])
-        df = df.merge(a, on=["Organisation - ID", "Organisation - Adresse"], how="left")
-    for c in geo_cols:
-        if c not in df.columns:
-            df[c] = None
+def _ecrire(base, table, lignes):
+    lot, n = [], 0
+    for l in lignes:
+        lot.append(l)
+        n += 1
+        if len(lot) >= 500:
+            base.ajouter(table, lot)
+            lot = []
+    base.ajouter(table, lot)
+    return n
 
-    a_faire = df[df["Organisation - Adresse"].notna() & df["Latitude"].isna()].copy()
-    a_faire["adresse_clean"] = (a_faire["Organisation - Adresse"]
-                                .str.replace(", France", "", regex=False).str.strip())
-    entree = a_faire[["Organisation - ID", "adresse_clean"]].rename(columns={"Organisation - ID": "id"})
-    total = len(entree)
-    for debut in range(0, total, TAILLE_LOT_BAN):
-        lot = entree.iloc[debut:debut + TAILLE_LOT_BAN]
-        ETAT["etape"] = "Géocodage BAN : " + f"{debut:,} / {total:,}".replace(",", " ") + " adresses…"
-        res = geocode_batch(lot)
-        res["id"] = res["id"].astype(str)
-        res = res.set_index("id")
-        for src, dst in [("latitude", "Latitude"), ("longitude", "Longitude"),
-                         ("result_score", "Score_geocodage"), ("result_label", "Adresse_normalisee"),
-                         ("result_postcode", "Code_postal"), ("result_city", "Ville"),
-                         ("result_type", "Type_matching")]:
-            if src in res.columns:
-                m = df["Organisation - ID"].map(res[src])
-                df[dst] = df[dst].where(df[dst].notna(), m)
-    return df, total
+
+def _geocoder(base, chemin_geo, geocode_batch):
+    """Envoie à la BAN les seules adresses inconnues, par lots enregistrés un à un."""
+    db = bl.ouvrir_geocodage(chemin_geo)
+    try:
+        adresses = bl.adresses_a_geocoder(db, base.tmp)
+        total = len(adresses)
+        for debut in range(0, total, TAILLE_LOT_BAN):
+            lot = adresses[debut:debut + TAILLE_LOT_BAN]
+            ETAT["etape"] = "Géocodage BAN : " + f"{debut:,} / {total:,}".replace(",", " ") + " adresses…"
+            envoi = pd.DataFrame({"id": [str(i) for i in range(len(lot))],
+                                  "adresse_clean": [x.replace(", France", "").strip() for x in lot]})
+            res = geocode_batch(envoi)
+            res = res.astype(object).where(res.notna(), None)
+            lignes = []
+            for r in res.to_dict("records"):
+                lignes.append((lot[int(r["id"])], r.get("latitude"), r.get("longitude"), r.get("result_score"),
+                               r.get("result_label"), bl.texte_id(r.get("result_postcode")),
+                               r.get("result_city"), r.get("result_type")))
+            bl.noter_geocodage(db, lignes)
+    finally:
+        db.close()
+    return total
+
+
+# ─── Suivi des essais : évite la boucle « plantage, redémarrage, relance » ──
+def _lire_essai(chemins):
+    try:
+        with open(chemins["essai"]) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _ecrire_essai(chemins, essai):
+    os.makedirs(os.path.dirname(chemins["essai"]), exist_ok=True)
+    with open(chemins["essai"], "w") as f:
+        json.dump(essai, f)
+
+
+def attente(chemins):
+    """'' si une mise à jour automatique peut partir, sinon la raison d'attendre."""
+    e = _lire_essai(chemins)
+    if e.get("erreur") and time.time() - e.get("le", 0) < PAUSE_APRES_ERREUR_MIN * 60:
+        return e["erreur"]
+    if e.get("arrets", 0) >= 2 and time.time() - e.get("le", 0) < PAUSE_APRES_PLANTAGE_H * 3600:
+        return "le serveur s'est arrêté deux fois pendant la mise à jour (mémoire ou redémarrage Render)"
+    return ""
 
 
 def synchroniser(chemins, geocode_batch, load_metadata, save_metadata):
-    """Lecture HubSpot + géocodage, puis remplacement des deux fichiers. À lancer dans un thread."""
+    """Lecture HubSpot + géocodage, puis remplacement de la base. À lancer dans un thread."""
+    base = None
     try:
+        if not os.path.exists(chemins["base"]) and os.path.exists(chemins["geocode"]) \
+                and os.path.exists(chemins["contacts"]):
+            ETAT["etape"] = "Reprise des données déjà en place…"
+            try:
+                bl.reprendre_excel(chemins["base"], chemins["geocode"], chemins["contacts"])
+            except Exception:                              # noqa: BLE001
+                traceback.print_exc()
+
         s = requests.Session()
         s.headers["Authorization"] = f"Bearer {os.environ.get('HUBSPOT_TOKEN', '').strip()}"
-        societes = lire_societes(s)
-        if societes.empty:
+        base = bl.Ecriture(chemins["base"])
+        base.table("societes", COLS_SOCIETES)
+        base.table("contacts", COLS_CONTACTS)
+        nb_soc = _ecrire(base, "societes", lire_societes(s))
+        if not nb_soc:
             raise RuntimeError("HubSpot n'a renvoyé aucune société : anciennes données conservées.")
-        contacts = lire_contacts(s)
-
-        ancien = None
-        if os.path.exists(chemins["geocode"]):
-            try:
-                ancien = pd.read_excel(chemins["geocode"], dtype={"Organisation - ID": str})
-            except Exception:                              # noqa: BLE001
-                ancien = None
-        geo, envoyees = _geocoder(societes, ancien, geocode_batch)
+        nb_con = _ecrire(base, "contacts", lire_contacts(s))
+        envoyees = _geocoder(base, chemins["geo"], geocode_batch)
 
         ETAT["etape"] = "Enregistrement…"
-        os.makedirs(os.path.dirname(chemins["geocode"]), exist_ok=True)
-        tmp_g, tmp_c = chemins["geocode"] + ".tmp.xlsx", chemins["contacts"] + ".tmp.xlsx"
-        geo.to_excel(tmp_g, index=False)
-        contacts.to_excel(tmp_c, index=False)
-        os.replace(tmp_g, chemins["geocode"])
-        os.replace(tmp_c, chemins["contacts"])
+        _, localisees = bl.reporter_geocodage(base, chemins["geo"])
+        base.terminer()
+        base = None
 
         now = datetime.now(timezone.utc).isoformat()
         meta = load_metadata()
         meta.update({
             "source": "hubspot",
-            "orgs_uploaded_at": now, "orgs_rows": int(len(geo)),
-            "contacts_uploaded_at": now, "contacts_rows": int(len(contacts)),
-            "geocoded_at": now, "geocoded_rows": int(len(geo)),
-            "geocoded_success": int(geo["Latitude"].notna().sum()),
-            "geocoded_sent": int(envoyees),
+            "orgs_uploaded_at": now, "orgs_rows": nb_soc,
+            "contacts_uploaded_at": now, "contacts_rows": nb_con,
+            "geocoded_at": now, "geocoded_rows": nb_soc,
+            "geocoded_success": localisees,
+            "geocoded_sent": envoyees,
         })
         save_metadata(meta)
         nb = lambda n: f"{n:,}".replace(",", " ")
-        ETAT["fin"] = (f"{nb(len(geo))} sociétés et {nb(len(contacts))} contacts lus dans HubSpot, "
+        ETAT["fin"] = (f"{nb(nb_soc)} sociétés et {nb(nb_con)} contacts lus dans HubSpot, "
                        f"{nb(envoyees)} adresses envoyées à la BAN.")
         ETAT["erreur"] = ""
+        _ecrire_essai(chemins, {})
     except Exception as e:                                 # noqa: BLE001
         ETAT["erreur"] = f"{type(e).__name__} : {e}"
         traceback.print_exc()
+        if base is not None:
+            base.abandonner()
+        _ecrire_essai(chemins, {"le": time.time(), "arrets": 0, "erreur": ETAT["erreur"]})
     finally:
         ETAT["en_cours"] = False
         ETAT["etape"] = ""
@@ -245,6 +284,9 @@ def lancer(chemins, geocode_batch, load_metadata, save_metadata):
         if ETAT["en_cours"]:
             return False
         ETAT.update({"en_cours": True, "etape": "Démarrage…", "erreur": "", "fin": ""})
+    # Compté comme un arrêt tant que la mise à jour n'est pas allée au bout.
+    avant = _lire_essai(chemins).get("arrets", 0)
+    _ecrire_essai(chemins, {"le": time.time(), "arrets": 1 if avant >= 2 else avant + 1})
     threading.Thread(target=synchroniser,
                      args=(chemins, geocode_batch, load_metadata, save_metadata),
                      daemon=True).start()

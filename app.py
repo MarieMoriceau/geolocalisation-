@@ -15,15 +15,22 @@ import streamlit as st
 import pandas as pd
 import requests
 
+import base_locale
 import hubspot_geo
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration
 # ─────────────────────────────────────────────────────────────────────────────
-DATA_DIR = "/var/data"
-ORGS_FILE = os.path.join(DATA_DIR, "organisations.xlsx")
-CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.xlsx")
-GEOCODED_FILE = os.path.join(DATA_DIR, "organisations_geocodees.xlsx")
+DATA_DIR = os.environ.get("DATA_DIR", "/var/data")
+BASE_FILE = os.path.join(DATA_DIR, "base.db")
+CHEMINS = {
+    "base": BASE_FILE,
+    "geo": os.path.join(DATA_DIR, "geocodage.db"),
+    "essai": os.path.join(DATA_DIR, "maj_essai.json"),
+    # Anciens fichiers Excel, recopiés une seule fois dans base.db
+    "geocode": os.path.join(DATA_DIR, "organisations_geocodees.xlsx"),
+    "contacts": os.path.join(DATA_DIR, "contacts.xlsx"),
+}
 META_FILE = os.path.join(DATA_DIR, "metadata.json")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
 HISTORY_MAX = 20  # Nombre max d'entrées conservées
@@ -205,102 +212,23 @@ def haversine(lat1, lon1, lat2, lon2):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Pipeline complet d'enrichissement
-# ─────────────────────────────────────────────────────────────────────────────
-def process_orgs_file(file_bytes, progress_bar=None):
-    """Lit, géocode et sauvegarde le fichier organisations."""
-    df = pd.read_excel(io.BytesIO(file_bytes))
-    df["Organisation - ID"] = df["Organisation - ID"].astype(str)
-
-    if progress_bar:
-        progress_bar.progress(0.05, text=f"{len(df)} lignes chargées — Préparation…")
-
-    # Préparer pour la BAN
-    df_to_geo = df[df["Organisation - Adresse"].notna()].copy()
-    df_to_geo["adresse_clean"] = (
-        df_to_geo["Organisation - Adresse"]
-        .str.replace(", France", "", regex=False)
-        .str.replace(",France", "", regex=False)
-        .str.strip()
-    )
-    geo_input = df_to_geo[["Organisation - ID", "adresse_clean"]].copy()
-    geo_input.columns = ["id", "adresse_clean"]
-
-    # Lancer le batch
-    geo_result = geocode_batch(geo_input, progress_bar=progress_bar)
-
-    # Fusionner
-    geo_keep = geo_result[
-        ["id", "latitude", "longitude", "result_score", "result_label",
-         "result_postcode", "result_city", "result_type"]
-    ].copy()
-    geo_keep.columns = [
-        "Organisation - ID", "Latitude", "Longitude", "Score_geocodage",
-        "Adresse_normalisee", "Code_postal", "Ville", "Type_matching",
-    ]
-    merged = df.merge(geo_keep, on="Organisation - ID", how="left")
-
-    if progress_bar:
-        progress_bar.progress(0.95, text="Sauvegarde…")
-
-    os.makedirs(DATA_DIR, exist_ok=True)
-    merged.to_excel(GEOCODED_FILE, index=False)
-    # On garde aussi le fichier brut pour traçabilité
-    with open(ORGS_FILE, "wb") as f:
-        f.write(file_bytes)
-
-    return len(merged), int(merged["Latitude"].notna().sum())
-
-
-def save_contacts_file(file_bytes):
-    df = pd.read_excel(io.BytesIO(file_bytes))
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(CONTACTS_FILE, "wb") as f:
-        f.write(file_bytes)
-    return len(df)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Requête de proximité
 # ─────────────────────────────────────────────────────────────────────────────
-@st.cache_data(show_spinner=False)
-def load_geocoded():
-    if not os.path.exists(GEOCODED_FILE):
-        return None
-    return pd.read_excel(GEOCODED_FILE)
-
-
-@st.cache_data(show_spinner=False)
-def load_contacts():
-    if not os.path.exists(CONTACTS_FILE):
-        return None
-    return pd.read_excel(CONTACTS_FILE)
-
-
 def run_proximity_search(pivot_address: str, radius_m: int):
     lat_p, lon_p, label, score = geocode_address(pivot_address)
     if lat_p is None:
         return None, "Impossible de géocoder l'adresse pivot."
 
-    orgs = load_geocoded()
-    contacts = load_contacts()
-    if orgs is None:
+    if not os.path.exists(BASE_FILE):
         return None, "Aucune société chargée pour l'instant : la lecture de HubSpot est en cours."
-    if contacts is None:
-        return None, "Aucun contact chargé pour l'instant : la lecture de HubSpot est en cours."
 
-    orgs = orgs.dropna(subset=["Latitude", "Longitude"]).copy()
-    orgs["Organisation - ID"] = orgs["Organisation - ID"].astype(str)
-    orgs["Distance_m"] = orgs.apply(
-        lambda r: haversine(lat_p, lon_p, r["Latitude"], r["Longitude"]), axis=1
-    )
+    orgs = base_locale.lire_zone(BASE_FILE, lat_p, lon_p, radius_m)
+    orgs["Distance_m"] = [haversine(lat_p, lon_p, la, lo)
+                          for la, lo in zip(orgs["Latitude"], orgs["Longitude"])]
     zone = orgs[orgs["Distance_m"] <= radius_m].copy()
     zone["Distance_m"] = zone["Distance_m"].round(0).astype(int)
     zone_ids = set(zone["Organisation - ID"])
-
-    contacts = contacts.dropna(subset=["Organisation - ID"]).copy()
-    contacts["Organisation - ID"] = contacts["Organisation - ID"].astype(int).astype(str)
-    contacts_zone = contacts[contacts["Organisation - ID"].isin(zone_ids)].copy()
+    contacts_zone = base_locale.lire_contacts_de(BASE_FILE, zone_ids)
 
     phone_cols = [c for c in [
         "Personne - PORTABLE", "Personne - Téléphone - Travail",
@@ -612,16 +540,11 @@ def _age_heures(iso_str):
     return (datetime.now(timezone.utc) - datetime.fromisoformat(iso_str)).total_seconds() / 3600
 
 
-if hubspot_geo.configure() and not hubspot_geo.ETAT["en_cours"]:
+attente = hubspot_geo.attente(CHEMINS) if not hubspot_geo.ETAT["en_cours"] else ""
+if hubspot_geo.configure() and not hubspot_geo.ETAT["en_cours"] and not attente:
     age = _age_heures(meta.get("orgs_uploaded_at"))
     if meta.get("source") != "hubspot" or age is None or age >= MAJ_HEURES:
-        hubspot_geo.lancer({"geocode": GEOCODED_FILE, "contacts": CONTACTS_FILE},
-                           geocode_batch, load_metadata, save_metadata)
-
-# Données rechargées dès qu'une synchro s'est terminée
-if st.session_state.get("donnees_du") != meta.get("orgs_uploaded_at"):
-    st.cache_data.clear()
-    st.session_state["donnees_du"] = meta.get("orgs_uploaded_at")
+        hubspot_geo.lancer(CHEMINS, geocode_batch, load_metadata, save_metadata)
 
 if not hubspot_geo.configure():
     st.error("❌ HUBSPOT_TOKEN manquant dans les variables d'environnement Render : pas de mise à jour possible.")
@@ -633,21 +556,28 @@ elif hubspot_geo.ETAT["en_cours"]:
     with col_b:
         if st.button("🔁 Actualiser", use_container_width=True):
             st.rerun()
-elif hubspot_geo.ETAT["erreur"]:
-    st.warning("⚠️ La dernière mise à jour HubSpot a échoué : " + hubspot_geo.ETAT["erreur"]
-               + " — les données ci-dessous sont les précédentes.")
+elif attente:
+    col_a, col_b = st.columns([6, 1])
+    with col_a:
+        st.warning(f"⚠️ La dernière mise à jour HubSpot n'a pas abouti : {attente}. "
+                   "Les données ci-dessous sont les précédentes, la recherche fonctionne.")
+    with col_b:
+        if st.button("🔁 Réessayer", use_container_width=True):
+            hubspot_geo.lancer(CHEMINS, geocode_batch, load_metadata, save_metadata)
+            st.rerun()
 
 # Bandeau état des données
 with st.container(border=True):
     st.subheader("📊 État des données")
+    lu = "Lu dans HubSpot" if meta.get("source") == "hubspot" else "Ancien import Pipedrive"
     c1, c2, c3 = st.columns(3)
     with c1:
         st.metric("Organisations", f"{meta['orgs_rows']:,}".replace(",", " "))
-        st.caption(f"Lu dans HubSpot : {fmt_date(meta['orgs_uploaded_at'])}")
+        st.caption(f"{lu} : {fmt_date(meta['orgs_uploaded_at'])}")
         st.caption(freshness_status(meta["orgs_uploaded_at"]))
     with c2:
         st.metric("Contacts", f"{meta['contacts_rows']:,}".replace(",", " "))
-        st.caption(f"Lu dans HubSpot : {fmt_date(meta['contacts_uploaded_at'])}")
+        st.caption(f"{lu} : {fmt_date(meta['contacts_uploaded_at'])}")
         st.caption(freshness_status(meta["contacts_uploaded_at"]))
     with c3:
         success = meta.get("geocoded_success", 0)
@@ -661,8 +591,8 @@ tab_search = st.container()
 
 # ─── Onglet Recherche ────────────────────────────────────────────────────────
 with tab_search:
-    if not os.path.exists(GEOCODED_FILE) or not os.path.exists(CONTACTS_FILE):
-        st.info("⏳ Première lecture de HubSpot en cours : compter une vingtaine de minutes. Tu peux fermer la page et revenir plus tard.")
+    if not os.path.exists(BASE_FILE):
+        st.info("⏳ Les données se préparent. Si des données étaient déjà en place, la recherche revient dans une minute ou deux ; sinon, compter une vingtaine de minutes. Tu peux fermer la page et revenir plus tard.")
     else:
         # Historique (au-dessus du formulaire)
         history = load_history()
