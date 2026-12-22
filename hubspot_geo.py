@@ -106,7 +106,7 @@ def _pages(s, objet, props, associations=None, etape=""):
         for o in d.get("results") or []:
             n += 1
             yield o
-        ETAT["etape"] = f"{etape} : {n:,} lus…".replace(",", " ")
+        ETAT["etape"] = f"{etape} : " + f"{n:,}".replace(",", " ") + " lus…"
         apres = ((d.get("paging") or {}).get("next") or {}).get("after")
         if not apres:
             return
@@ -177,7 +177,7 @@ def _geocoder(df, ancien, geocode_batch):
     total = len(entree)
     for debut in range(0, total, TAILLE_LOT_BAN):
         lot = entree.iloc[debut:debut + TAILLE_LOT_BAN]
-        ETAT["etape"] = f"Géocodage BAN : {debut:,} / {total:,} adresses…".replace(",", " ")
+        ETAT["etape"] = "Géocodage BAN : " + f"{debut:,} / {total:,}".replace(",", " ") + " adresses…"
         res = geocode_batch(lot)
         res["id"] = res["id"].astype(str)
         res = res.set_index("id")

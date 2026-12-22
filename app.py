@@ -31,10 +31,6 @@ HISTORY_MAX = 20  # Nombre max d'entrées conservées
 BAN_SEARCH = "https://data.geopf.fr/geocodage/search//"
 BAN_BATCH = "https://data.geopf.fr/geocodage/search/csv/"
 
-# Mot de passe admin (à changer dans les Secrets HF : ADMIN_PASSWORD)
-# .strip() pour nettoyer les sauts de ligne / espaces parasites du copier-coller
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
-
 # Mot de passe d'accès à l'application (commerciaux)
 # Si non configuré, l'app est ouverte (à éviter en production)
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
@@ -77,16 +73,14 @@ def fmt_date(iso_str):
 
 
 def freshness_status(iso_str):
-    """🟢 < 30j, 🟠 30-60j, 🔴 > 60j"""
+    """🟢 moins d'un jour, 🟠 au-delà (la mise à jour se fait à l'ouverture)."""
     if not iso_str:
-        return "⚪ Aucun fichier"
+        return "⚪ Pas encore lu"
     dt = datetime.fromisoformat(iso_str)
-    age_days = (datetime.now(timezone.utc) - dt).days
-    if age_days < 30:
-        return f"🟢 À jour ({age_days} j)"
-    elif age_days < 60:
-        return f"🟠 À rafraîchir ({age_days} j)"
-    return f"🔴 Périmé ({age_days} j)"
+    heures = (datetime.now(timezone.utc) - dt).total_seconds() / 3600
+    if heures < 24:
+        return f"🟢 À jour (il y a {heures:.0f} h)" if heures >= 1 else "🟢 À jour (il y a moins d'1 h)"
+    return f"🟠 Lu il y a {heures / 24:.0f} j"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -291,9 +285,9 @@ def run_proximity_search(pivot_address: str, radius_m: int):
     orgs = load_geocoded()
     contacts = load_contacts()
     if orgs is None:
-        return None, "Aucune société chargée. Va dans l'onglet Admin pour synchroniser HubSpot."
+        return None, "Aucune société chargée pour l'instant : la lecture de HubSpot est en cours."
     if contacts is None:
-        return None, "Aucun contact chargé. Va dans l'onglet Admin pour synchroniser HubSpot."
+        return None, "Aucun contact chargé pour l'instant : la lecture de HubSpot est en cours."
 
     orgs = orgs.dropna(subset=["Latitude", "Longitude"]).copy()
     orgs["Organisation - ID"] = orgs["Organisation - ID"].astype(str)
@@ -606,6 +600,43 @@ if APP_PASSWORD and st.session_state.get("authenticated"):
 
 meta = load_metadata()
 
+# Mise à jour automatique : à chaque ouverture, si la dernière lecture HubSpot
+# date de plus de MAJ_HEURES heures (1 h par défaut), une synchro part en
+# arrière-plan. La recherche reste utilisable avec les données en place.
+MAJ_HEURES = float(os.environ.get("MAJ_HEURES", "1"))
+
+
+def _age_heures(iso_str):
+    if not iso_str:
+        return None
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(iso_str)).total_seconds() / 3600
+
+
+if hubspot_geo.configure() and not hubspot_geo.ETAT["en_cours"]:
+    age = _age_heures(meta.get("orgs_uploaded_at"))
+    if meta.get("source") != "hubspot" or age is None or age >= MAJ_HEURES:
+        hubspot_geo.lancer({"geocode": GEOCODED_FILE, "contacts": CONTACTS_FILE},
+                           geocode_batch, load_metadata, save_metadata)
+
+# Données rechargées dès qu'une synchro s'est terminée
+if st.session_state.get("donnees_du") != meta.get("orgs_uploaded_at"):
+    st.cache_data.clear()
+    st.session_state["donnees_du"] = meta.get("orgs_uploaded_at")
+
+if not hubspot_geo.configure():
+    st.error("❌ HUBSPOT_TOKEN manquant dans les variables d'environnement Render : pas de mise à jour possible.")
+elif hubspot_geo.ETAT["en_cours"]:
+    col_a, col_b = st.columns([6, 1])
+    with col_a:
+        st.info(f"🔄 Mise à jour depuis HubSpot en cours ({hubspot_geo.ETAT['etape']}). "
+                "Les recherches utilisent les données ci-dessous en attendant.")
+    with col_b:
+        if st.button("🔁 Actualiser", use_container_width=True):
+            st.rerun()
+elif hubspot_geo.ETAT["erreur"]:
+    st.warning("⚠️ La dernière mise à jour HubSpot a échoué : " + hubspot_geo.ETAT["erreur"]
+               + " — les données ci-dessous sont les précédentes.")
+
 # Bandeau état des données
 with st.container(border=True):
     st.subheader("📊 État des données")
@@ -626,12 +657,12 @@ with st.container(border=True):
         st.caption(f"Lancé : {fmt_date(meta['geocoded_at'])}")
         st.caption(f"{success:,} / {total:,} adresses".replace(",", " "))
 
-tab_search, tab_admin = st.tabs(["🔍 Recherche", "⚙️ Admin (synchro HubSpot)"])
+tab_search = st.container()
 
 # ─── Onglet Recherche ────────────────────────────────────────────────────────
 with tab_search:
     if not os.path.exists(GEOCODED_FILE) or not os.path.exists(CONTACTS_FILE):
-        st.warning("⚠️ Aucune donnée chargée. Va dans l'onglet **Admin** pour lancer la synchronisation HubSpot.")
+        st.info("⏳ Première lecture de HubSpot en cours : compter une vingtaine de minutes. Tu peux fermer la page et revenir plus tard.")
     else:
         # Historique (au-dessus du formulaire)
         history = load_history()
@@ -800,44 +831,6 @@ with tab_search:
                     "Valeur": st.column_config.TextColumn(width="large"),
                 },
             )
-
-# ─── Onglet Admin ────────────────────────────────────────────────────────────
-with tab_admin:
-    st.markdown("### 🔐 Zone d'administration")
-    pwd = st.text_input("Mot de passe admin", type="password")
-    if pwd != ADMIN_PASSWORD:
-        if pwd:
-            st.error("Mot de passe incorrect.")
-        st.info("Saisis le mot de passe pour accéder aux imports.")
-    else:
-        st.success("✅ Accès admin")
-
-        st.markdown("#### 🔄 Synchronisation HubSpot")
-        st.caption(
-            "Lit toutes les sociétés et tous les contacts dans HubSpot, puis géocode "
-            "les adresses nouvelles ou modifiées via la BAN. Compter une vingtaine de "
-            "minutes la première fois, moins ensuite. Ça tourne sur le serveur : "
-            "tu peux fermer la page. Rien n'est écrit dans HubSpot."
-        )
-        if not hubspot_geo.configure():
-            st.error("❌ HUBSPOT_TOKEN manquant dans les variables d'environnement Render.")
-        elif hubspot_geo.ETAT["en_cours"]:
-            st.info(f"⏳ Synchronisation en cours — {hubspot_geo.ETAT['etape']}")
-            if st.button("🔁 Actualiser l'avancement"):
-                st.rerun()
-        else:
-            if hubspot_geo.ETAT["fin"]:
-                st.success("✅ " + hubspot_geo.ETAT["fin"])
-            if hubspot_geo.ETAT["erreur"]:
-                st.error("❌ Dernière synchronisation en échec : " + hubspot_geo.ETAT["erreur"]
-                         + " — les anciennes données sont conservées.")
-            if st.button("🚀 Synchroniser depuis HubSpot", type="primary"):
-                chemins = {"geocode": GEOCODED_FILE, "contacts": CONTACTS_FILE}
-                hubspot_geo.lancer(chemins, geocode_batch, load_metadata, save_metadata)
-                st.cache_data.clear()
-                st.rerun()
-        if not hubspot_geo.ETAT["en_cours"] and hubspot_geo.ETAT["fin"]:
-            st.cache_data.clear()
 
 st.markdown("---")
 st.caption("Source géocodage : API officielle Base Adresse Nationale (adresse.data.gouv.fr — IGN/INSEE/DINUM)")

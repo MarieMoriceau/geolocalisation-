@@ -9,8 +9,6 @@ services:
     envVars:
       - key: APP_PASSWORD
         sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
       - key: HUBSPOT_TOKEN
         sync: false
     disk:
